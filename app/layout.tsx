@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "RecallAlarm",
   description:
-    "The alarm clock that won't stop ringing until you pass a quiz on what you studied yesterday. Built for Korean learners — and anyone who forgets.",
+    "The alarm that only stops when you prove you remember. Pass a quiz on yesterday's words, then tick off everything you need before you leave.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
