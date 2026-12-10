@@ -6,9 +6,11 @@ import { supabase } from "@/lib/supabase";
 type Card = { id: string; question: string; answer: string; lapses: number };
 type CheckItem = { id: string; label: string };
 type Phase = "loading" | "ringing" | "snoozed" | "quiz" | "checklist" | "passed";
+type Mode = "quiz" | "checklist" | "both";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const SNOOZE_SECONDS = 20;
+const RING_LIMIT = 600;
 
 function matches(input: string, answer: string) {
   const norm = (s: string) => s.trim().toLowerCase();
@@ -51,6 +53,7 @@ function Presence({ count }: { count: number }) {
 
 export default function Home() {
   const [phase, setPhase] = useState<Phase>("loading");
+  const [mode, setMode] = useState<Mode>("both");
   const [cards, setCards] = useState<Card[]>([]);
   const [items, setItems] = useState<CheckItem[]>([]);
   const [quiz, setQuiz] = useState<Card[]>([]);
@@ -59,8 +62,12 @@ export default function Home() {
   const [wrong, setWrong] = useState(false);
   const [streak, setStreak] = useState(0);
   const [clock, setClock] = useState("");
-  const [alarmTime, setAlarmTime] = useState("07:30");
-  const [alarmSet, setAlarmSet] = useState(false);
+  const [quizTime, setQuizTime] = useState("07:30");
+  const [checkTime, setCheckTime] = useState("08:45");
+  const [quizArmed, setQuizArmed] = useState(false);
+  const [checkArmed, setCheckArmed] = useState(false);
+  const [quizDone, setQuizDone] = useState(false);
+  const [checkDone, setCheckDone] = useState(false);
   const [q, setQ] = useState("");
   const [a, setA] = useState("");
   const [adding, setAdding] = useState(false);
@@ -68,15 +75,12 @@ export default function Home() {
   const [online, setOnline] = useState(1);
   const [snoozes, setSnoozes] = useState(0);
   const [snoozeLeft, setSnoozeLeft] = useState(0);
-  const [forgot, setForgot] = useState<Set<string>>(new Set());
-  const [forgotSent, setForgotSent] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(new Set());
-  const [ringLeft, setRingLeft] = useState(600);
+  const [ringLeft, setRingLeft] = useState(RING_LIMIT);
   const [gaveUp, setGaveUp] = useState(false);
   const siren = useRef<{ ctx: AudioContext; t: ReturnType<typeof setInterval> } | null>(null);
   const snoozeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const ringStart = useRef<number | null>(null);
-  const RING_LIMIT = 600;
 
   const startSiren = () => {
     if (siren.current) return;
@@ -108,8 +112,9 @@ export default function Home() {
     siren.current = null;
   };
 
-  const ring = () => {
+  const ring = (m: Mode) => {
     if (!ringStart.current) ringStart.current = Date.now();
+    setMode(m);
     setPhase("ringing");
     startSiren();
   };
@@ -120,19 +125,40 @@ export default function Home() {
     setPhase("passed");
   };
 
+  const doneFor = (m: "quiz" | "checklist") =>
+    localStorage.getItem(m === "quiz" ? "ra_done_quiz" : "ra_done_checklist") === today();
+
   useEffect(() => {
     const load = async () => {
       const [{ data: cardData }, { data: itemData }] = await Promise.all([
         supabase.from("cards").select("*").order("created_at"),
         supabase.from("checklist").select("*").order("created_at"),
       ]);
-      setCards((cardData as Card[]) ?? []);
-      setItems((itemData as CheckItem[]) ?? []);
+      const cardList = (cardData as Card[]) ?? [];
+      const itemList = (itemData as CheckItem[]) ?? [];
+      setCards(cardList);
+      setItems(itemList);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
-      setAlarmTime(localStorage.getItem("ra_alarm") ?? "07:30");
-      const passed = localStorage.getItem("ra_pass") === today();
-      if (!passed) ringStart.current = Date.now();
-      setPhase(passed ? "passed" : "ringing");
+      setQuizTime(localStorage.getItem("ra_time_quiz") ?? "07:30");
+      setCheckTime(localStorage.getItem("ra_time_checklist") ?? "08:45");
+      const qd = doneFor("quiz") || !cardList.length;
+      const cd = doneFor("checklist") || !itemList.length;
+      setQuizDone(qd);
+      setCheckDone(cd);
+      if (!qd && !cd) {
+        ringStart.current = Date.now();
+        setPhase("ringing");
+      } else if (!qd) {
+        ringStart.current = Date.now();
+        setMode("quiz");
+        setPhase("ringing");
+      } else if (!cd) {
+        ringStart.current = Date.now();
+        setMode("checklist");
+        setPhase("ringing");
+      } else {
+        setPhase("passed");
+      }
     };
     load();
   }, []);
@@ -156,13 +182,9 @@ export default function Home() {
       const now = new Date();
       setClock(now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
       const hm = now.toTimeString().slice(0, 5);
-      if (
-        alarmSet &&
-        hm === alarmTime &&
-        phase === "passed" &&
-        localStorage.getItem("ra_pass") !== today()
-      ) {
-        ring();
+      if (phase === "passed") {
+        if (quizArmed && hm === quizTime && !quizDone && cards.length) ring("quiz");
+        else if (checkArmed && hm === checkTime && !checkDone && items.length) ring("checklist");
       }
       if (ringStart.current && phase !== "passed" && phase !== "snoozed") {
         const left = Math.max(0, RING_LIMIT - Math.floor((Date.now() - ringStart.current) / 1000));
@@ -171,7 +193,7 @@ export default function Home() {
       }
     }, 1000);
     return () => clearInterval(tick);
-  }, [alarmTime, alarmSet, phase]);
+  }, [quizTime, checkTime, quizArmed, checkArmed, quizDone, checkDone, phase, cards.length, items.length]);
 
   useEffect(() => {
     if (phase === "ringing" || phase === "quiz" || phase === "checklist") startSiren();
@@ -179,13 +201,17 @@ export default function Home() {
     return stopSiren;
   }, [phase]);
 
-  const beginQuiz = () => {
+  const begin = () => {
+    setChecked(new Set());
+    if (mode === "checklist" || !cards.length) {
+      setPhase("checklist");
+      return;
+    }
     const sorted = [...cards].sort((x, y) => y.lapses - x.lapses);
     setQuiz(sorted.slice(0, Math.min(5 + snoozes, sorted.length)));
     setQi(0);
     setInput("");
-    setPhase(cards.length ? "quiz" : "checklist");
-    setChecked(new Set());
+    setPhase("quiz");
   };
 
   const snooze = () => {
@@ -196,7 +222,7 @@ export default function Home() {
       setSnoozeLeft((s) => {
         if (s <= 1) {
           clearInterval(snoozeTimer.current!);
-          ring();
+          ring(mode);
           return 0;
         }
         return s - 1;
@@ -204,15 +230,25 @@ export default function Home() {
     }, 1000);
   };
 
+  const markDone = (m: "quiz" | "checklist") => {
+    localStorage.setItem(m === "quiz" ? "ra_done_quiz" : "ra_done_checklist", today());
+    if (m === "quiz") setQuizDone(true);
+    else setCheckDone(true);
+  };
+
   const finishPass = () => {
     ringStart.current = null;
     setGaveUp(false);
-    const last = localStorage.getItem("ra_pass");
-    const yesterday = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
-    const next = last === yesterday ? streak + 1 : 1;
-    localStorage.setItem("ra_pass", today());
-    localStorage.setItem("ra_streak", String(next));
-    setStreak(next);
+    if (mode !== "checklist") markDone("quiz");
+    if (mode !== "quiz") markDone("checklist");
+    if (localStorage.getItem("ra_pass") !== today()) {
+      const last = localStorage.getItem("ra_pass");
+      const yesterday = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
+      const next = last === yesterday ? streak + 1 : 1;
+      localStorage.setItem("ra_pass", today());
+      localStorage.setItem("ra_streak", String(next));
+      setStreak(next);
+    }
     setPhase("passed");
   };
 
@@ -229,7 +265,7 @@ export default function Home() {
     if (qi + 1 < quiz.length) {
       setQi(qi + 1);
       setInput("");
-    } else if (items.length) {
+    } else if (mode === "both" && items.length) {
       setChecked(new Set());
       setPhase("checklist");
     } else {
@@ -243,24 +279,6 @@ export default function Home() {
       next.has(id) ? next.delete(id) : next.add(id);
       return next;
     });
-  };
-
-  const toggleForgot = (id: string) => {
-    setForgot((prev) => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
-    });
-  };
-
-  const submitForgot = async () => {
-    setForgotSent(true);
-    for (const id of forgot) {
-      const card = cards.find((c) => c.id === id);
-      if (!card) continue;
-      await supabase.from("cards").update({ lapses: card.lapses + 1 }).eq("id", id);
-    }
-    setCards(cards.map((c) => (forgot.has(c.id) ? { ...c, lapses: c.lapses + 1 } : c)));
   };
 
   const addCard = async () => {
@@ -293,10 +311,22 @@ export default function Home() {
     await supabase.from("checklist").delete().eq("id", id);
   };
 
-  const saveAlarm = (v: string) => {
-    setAlarmTime(v);
-    localStorage.setItem("ra_alarm", v);
+  const saveTime = (which: "quiz" | "checklist", v: string) => {
+    if (which === "quiz") {
+      setQuizTime(v);
+      localStorage.setItem("ra_time_quiz", v);
+    } else {
+      setCheckTime(v);
+      localStorage.setItem("ra_time_checklist", v);
+    }
   };
+
+  const ringLabel =
+    mode === "quiz"
+      ? "words review due — prove you remember"
+      : mode === "checklist"
+        ? "leaving check due — tick everything before you go"
+        : "review due — words first, then the checklist";
 
   if (phase === "loading") {
     return <main className="flex-1 grid place-items-center text-zinc-500">loading…</main>;
@@ -317,13 +347,11 @@ export default function Home() {
             <p className="font-mono text-6xl md:text-7xl font-bold tracking-tight tabular-nums">
               {clock}
             </p>
-            <p className="mt-4 text-red-200/90 text-lg font-medium">
-              Review due. The alarm does not stop until you remember.
-            </p>
+            <p className="mt-4 text-red-200/90 text-lg font-medium">{ringLabel}</p>
           </div>
           <div className="space-y-3">
             <button
-              onClick={beginQuiz}
+              onClick={begin}
               className="animate-ring-pulse rounded-full bg-red-500 px-14 py-5 text-2xl font-extrabold text-white tracking-wide hover:bg-red-400 transition active:scale-95"
             >
               DISMISS
@@ -338,8 +366,11 @@ export default function Home() {
             </div>
           </div>
           <p className="text-sm text-red-400/70">
-            {cards.length} words + {items.length} leaving checks today
-            {snoozes > 0 && ` · snoozed ${snoozes}× → +${snoozes} question${snoozes > 1 ? "s" : ""}`}
+            {mode !== "checklist" && `${Math.min(5 + snoozes, cards.length)} words`}
+            {mode === "both" && " + "}
+            {mode !== "quiz" && `${items.length} leaving checks`}
+            {mode === "quiz" && " today"}
+            {snoozes > 0 && ` · snoozed ${snoozes}×`}
           </p>
           <p className="text-xs text-red-500/50 font-mono">
             outlast it {Math.floor(ringLeft / 60)}:{String(ringLeft % 60).padStart(2, "0")} and it gives up — but no streak
@@ -367,6 +398,7 @@ export default function Home() {
 
   if (phase === "quiz") {
     const card = quiz[qi];
+    const total = mode === "both" && items.length ? 2 : 1;
     const pct = Math.round((qi / quiz.length) * 100);
     return (
       <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
@@ -375,7 +407,8 @@ export default function Home() {
           <div className="space-y-2">
             <div className="flex items-center justify-between text-sm text-red-200/80">
               <span className="flex items-center gap-2">
-                <Bell className="w-4 h-4 animate-bell text-red-400" /> step 1 of 2 — recall the words
+                <Bell className="w-4 h-4 animate-bell text-red-400" />
+                {total === 2 ? "step 1 of 2 — recall the words" : "recall the words"}
               </span>
               <span className="font-mono">
                 {qi + 1} / {quiz.length}
@@ -429,13 +462,15 @@ export default function Home() {
 
   if (phase === "checklist") {
     const left = items.length - checked.size;
+    const total = mode === "both" ? 2 : 1;
     return (
       <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
         <Presence count={online} />
         <div className="w-full max-w-md space-y-6 animate-fade-up">
           <div className="flex items-center justify-between text-sm text-red-200/80">
             <span className="flex items-center gap-2">
-              <Bell className="w-4 h-4 animate-bell text-red-400" /> step 2 of 2 — before you leave
+              <Bell className="w-4 h-4 animate-bell text-red-400" />
+              {total === 2 ? "step 2 of 2 — before you leave" : "before you leave"}
             </span>
             <span className="font-mono">{left} left</span>
           </div>
@@ -486,6 +521,8 @@ export default function Home() {
     );
   }
 
+  const pending = !quizDone && cards.length ? "quiz" : !checkDone && items.length ? "checklist" : null;
+
   return (
     <main className="calm-glow flex-1 p-6">
       <Presence count={online} />
@@ -501,8 +538,20 @@ export default function Home() {
             <p className="text-amber-400/90">
               fine, it gave up after 10 minutes — no streak today
             </p>
+          ) : pending ? (
+            <div className="space-y-2">
+              <p className="text-amber-400/90">
+                still due: {pending === "quiz" ? "words review" : "leaving checklist"}
+              </p>
+              <button
+                onClick={() => ring(pending)}
+                className="rounded-full bg-red-500 px-6 py-2 text-sm font-bold text-white hover:bg-red-400 transition"
+              >
+                do it now
+              </button>
+            </div>
           ) : (
-            <p className="text-zinc-400">silenced. see you tomorrow.</p>
+            <p className="text-zinc-400">all clear. see you tomorrow.</p>
           )}
           <p className="font-mono text-xl text-zinc-600 tabular-nums">{clock}</p>
         </header>
@@ -514,52 +563,81 @@ export default function Home() {
           </div>
           <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
             <p className="text-4xl font-bold">{cards.length}</p>
-            <p className="mt-1 text-sm text-zinc-500">words</p>
+            <p className="mt-1 text-sm text-zinc-500">
+              words {quizDone ? "· done ✓" : "· due"}
+            </p>
           </div>
           <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
             <p className="text-4xl font-bold">{items.length}</p>
-            <p className="mt-1 text-sm text-zinc-500">leaving checks</p>
+            <p className="mt-1 text-sm text-zinc-500">
+              checks {checkDone ? "· done ✓" : "· due"}
+            </p>
           </div>
         </section>
 
-        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
-          <div className="flex items-center justify-between">
-            <h2 className="font-bold text-lg">Forgot any of the words?</h2>
-            <span className="text-xs text-zinc-500">honesty check</span>
-          </div>
-          <p className="text-sm text-zinc-500">
-            Tick the ones that already slipped — they&apos;ll come back first tomorrow.
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-5 animate-fade-up">
+          <h2 className="font-bold text-lg">Alarms</h2>
+          {[
+            {
+              label: "words review",
+              desc: "rings until you pass the recall quiz",
+              time: quizTime,
+              armed: quizArmed,
+              setTime: (v: string) => saveTime("quiz", v),
+              toggle: () => setQuizArmed(!quizArmed),
+              test: () => ring("quiz"),
+              disabled: !cards.length,
+            },
+            {
+              label: "before you leave",
+              desc: "rings until every box is ticked",
+              time: checkTime,
+              armed: checkArmed,
+              setTime: (v: string) => saveTime("checklist", v),
+              toggle: () => setCheckArmed(!checkArmed),
+              test: () => ring("checklist"),
+              disabled: !items.length,
+            },
+          ].map((al) => (
+            <div key={al.label} className="rounded-xl bg-zinc-950/60 border border-zinc-800 p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="font-semibold">{al.label}</p>
+                  <p className="text-xs text-zinc-500">{al.desc}</p>
+                </div>
+                <button
+                  onClick={al.test}
+                  disabled={al.disabled}
+                  className="rounded-lg border border-red-900 px-3 py-1.5 text-xs text-red-400 hover:bg-red-950/60 transition disabled:opacity-40"
+                >
+                  test
+                </button>
+              </div>
+              <div className="flex items-center gap-3">
+                <input
+                  type="time"
+                  value={al.time}
+                  onChange={(e) => al.setTime(e.target.value)}
+                  className="rounded-xl bg-zinc-900 border border-zinc-700 px-4 py-2 text-lg font-mono"
+                />
+                <button
+                  onClick={al.toggle}
+                  disabled={al.disabled}
+                  className={`rounded-xl px-5 py-2 font-semibold transition disabled:opacity-40 ${
+                    al.armed
+                      ? "bg-red-500 text-white"
+                      : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                  }`}
+                >
+                  {al.armed ? "armed" : "arm"}
+                </button>
+              </div>
+            </div>
+          ))}
+          <p className="text-sm text-zinc-600">
+            Keep the tab open — when a time hits, that alarm rings and locks until you
+            clear its challenge. Each alarm is independent.
           </p>
-          <ul className="space-y-2">
-            {(quiz.length ? quiz : cards.slice(0, 5)).map((c) => (
-              <li key={c.id}>
-                <label className="flex items-center gap-3 rounded-xl bg-zinc-950/60 border border-zinc-800 px-4 py-3 cursor-pointer hover:border-zinc-600 transition">
-                  <input
-                    type="checkbox"
-                    checked={forgot.has(c.id)}
-                    disabled={forgotSent}
-                    onChange={() => toggleForgot(c.id)}
-                    className="w-5 h-5 rounded accent-red-500"
-                  />
-                  <span className="flex-1">{c.question}</span>
-                  <span className="text-zinc-500 text-sm">{c.answer}</span>
-                </label>
-              </li>
-            ))}
-          </ul>
-          {!forgotSent ? (
-            <button
-              onClick={submitForgot}
-              disabled={forgot.size === 0}
-              className="w-full rounded-xl bg-zinc-800 py-3 font-semibold text-zinc-200 hover:bg-zinc-700 transition disabled:opacity-40"
-            >
-              mark {forgot.size > 0 ? `${forgot.size} ` : ""}as forgotten
-            </button>
-          ) : (
-            <p className="text-center text-sm text-amber-400/90">
-              noted — they&apos;re first in tomorrow&apos;s quiz
-            </p>
-          )}
         </section>
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
@@ -600,40 +678,6 @@ export default function Home() {
               +
             </button>
           </div>
-        </section>
-
-        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
-          <h2 className="font-bold text-lg">Tomorrow&apos;s alarm</h2>
-          <div className="flex items-center gap-3">
-            <input
-              type="time"
-              value={alarmTime}
-              onChange={(e) => saveAlarm(e.target.value)}
-              className="rounded-xl bg-zinc-950 border border-zinc-700 px-4 py-2.5 text-lg font-mono"
-            />
-            <button
-              onClick={() => {
-                setAlarmSet(!alarmSet);
-                if (!alarmSet && "Notification" in window) Notification.requestPermission();
-              }}
-              className={`rounded-xl px-5 py-2.5 font-semibold transition ${
-                alarmSet
-                  ? "bg-red-500 text-white"
-                  : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
-              }`}
-            >
-              {alarmSet ? "armed" : "arm alarm"}
-            </button>
-            <button
-              onClick={ring}
-              className="ml-auto rounded-xl border border-red-900 px-4 py-2.5 text-sm text-red-400 hover:bg-red-950/60 transition"
-            >
-              test
-            </button>
-          </div>
-          <p className="text-sm text-zinc-600">
-            Keep the tab open — at {alarmTime} it rings and locks until you pass.
-          </p>
         </section>
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
