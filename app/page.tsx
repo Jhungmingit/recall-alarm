@@ -71,8 +71,12 @@ export default function Home() {
   const [forgot, setForgot] = useState<Set<string>>(new Set());
   const [forgotSent, setForgotSent] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [ringLeft, setRingLeft] = useState(600);
+  const [gaveUp, setGaveUp] = useState(false);
   const siren = useRef<{ ctx: AudioContext; t: ReturnType<typeof setInterval> } | null>(null);
   const snoozeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const ringStart = useRef<number | null>(null);
+  const RING_LIMIT = 600;
 
   const startSiren = () => {
     if (siren.current) return;
@@ -105,8 +109,15 @@ export default function Home() {
   };
 
   const ring = () => {
+    if (!ringStart.current) ringStart.current = Date.now();
     setPhase("ringing");
     startSiren();
+  };
+
+  const mercySilence = () => {
+    ringStart.current = null;
+    setGaveUp(true);
+    setPhase("passed");
   };
 
   useEffect(() => {
@@ -119,7 +130,9 @@ export default function Home() {
       setItems((itemData as CheckItem[]) ?? []);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
       setAlarmTime(localStorage.getItem("ra_alarm") ?? "07:30");
-      setPhase(localStorage.getItem("ra_pass") === today() ? "passed" : "ringing");
+      const passed = localStorage.getItem("ra_pass") === today();
+      if (!passed) ringStart.current = Date.now();
+      setPhase(passed ? "passed" : "ringing");
     };
     load();
   }, []);
@@ -150,6 +163,11 @@ export default function Home() {
         localStorage.getItem("ra_pass") !== today()
       ) {
         ring();
+      }
+      if (ringStart.current && phase !== "passed" && phase !== "snoozed") {
+        const left = Math.max(0, RING_LIMIT - Math.floor((Date.now() - ringStart.current) / 1000));
+        setRingLeft(left);
+        if (left === 0) mercySilence();
       }
     }, 1000);
     return () => clearInterval(tick);
@@ -187,6 +205,8 @@ export default function Home() {
   };
 
   const finishPass = () => {
+    ringStart.current = null;
+    setGaveUp(false);
     const last = localStorage.getItem("ra_pass");
     const yesterday = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
     const next = last === yesterday ? streak + 1 : 1;
@@ -320,6 +340,9 @@ export default function Home() {
           <p className="text-sm text-red-400/70">
             {cards.length} words + {items.length} leaving checks today
             {snoozes > 0 && ` · snoozed ${snoozes}× → +${snoozes} question${snoozes > 1 ? "s" : ""}`}
+          </p>
+          <p className="text-xs text-red-500/50 font-mono">
+            outlast it {Math.floor(ringLeft / 60)}:{String(ringLeft % 60).padStart(2, "0")} and it gives up — but no streak
           </p>
         </div>
       </main>
@@ -474,7 +497,13 @@ export default function Home() {
             </svg>
           </div>
           <h1 className="text-3xl font-bold tracking-tight">Recall Alarm</h1>
-          <p className="text-zinc-400">silenced. see you tomorrow.</p>
+          {gaveUp ? (
+            <p className="text-amber-400/90">
+              fine, it gave up after 10 minutes — no streak today
+            </p>
+          ) : (
+            <p className="text-zinc-400">silenced. see you tomorrow.</p>
+          )}
           <p className="font-mono text-xl text-zinc-600 tabular-nums">{clock}</p>
         </header>
 
