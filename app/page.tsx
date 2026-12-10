@@ -533,7 +533,7 @@ export default function Home() {
               <path d="M4 12.5l5 5L20 6.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </div>
-          <h1 className="text-3xl font-bold tracking-tight">Recall Alarm</h1>
+          <h1 className="text-3xl font-bold tracking-tight">RecallAlarm</h1>
           {gaveUp ? (
             <p className="text-amber-400/90">
               fine, it gave up after 10 minutes — no streak today

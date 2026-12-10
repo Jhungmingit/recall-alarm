@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Recall Alarm",
+  title: "RecallAlarm",
   description:
     "The alarm clock that won't stop ringing until you pass a quiz on what you studied yesterday. Built for Korean learners — and anyone who forgets.",
 };
