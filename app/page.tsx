@@ -3,15 +3,18 @@
 import { useEffect, useRef, useState } from "react";
 import { supabase } from "@/lib/supabase";
 
-type Card = { id: string; question: string; answer: string };
-type Phase = "loading" | "ringing" | "quiz" | "passed";
+type Card = { id: string; question: string; answer: string; lapses: number };
+type Phase = "loading" | "ringing" | "snoozed" | "quiz" | "passed";
 
 const today = () => new Date().toISOString().slice(0, 10);
+const SNOOZE_SECONDS = 20;
 
 function matches(input: string, answer: string) {
   const norm = (s: string) => s.trim().toLowerCase();
-  const variants = answer.split(/[/,;]/).map((v) => v.trim());
-  return variants.some((v) => norm(v) === norm(input));
+  return answer
+    .split(/[/,;]/)
+    .map((v) => v.trim())
+    .some((v) => norm(v) === norm(input));
 }
 
 function Bell({ className }: { className?: string }) {
@@ -20,6 +23,28 @@ function Bell({ className }: { className?: string }) {
       <path d="M32 14c-8 0-14 6.3-14 14v8l-4 8h36l-4-8v-8c0-7.7-6-14-14-14z" />
       <circle cx="32" cy="50" r="4" />
     </svg>
+  );
+}
+
+function Equalizer() {
+  return (
+    <div className="flex items-end gap-1 h-6" aria-hidden>
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} className="eq-bar w-1 rounded-full bg-red-400" />
+      ))}
+    </div>
+  );
+}
+
+function Presence({ count }: { count: number }) {
+  return (
+    <div className="fixed top-4 right-4 z-50 flex items-center gap-2 rounded-full bg-zinc-900/80 backdrop-blur border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400">
+      <span className="relative flex h-2 w-2">
+        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60" />
+        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+      </span>
+      {count} reviewing now
+    </div>
   );
 }
 
@@ -37,7 +62,13 @@ export default function Home() {
   const [q, setQ] = useState("");
   const [a, setA] = useState("");
   const [adding, setAdding] = useState(false);
+  const [online, setOnline] = useState(1);
+  const [snoozes, setSnoozes] = useState(0);
+  const [snoozeLeft, setSnoozeLeft] = useState(0);
+  const [forgot, setForgot] = useState<Set<string>>(new Set());
+  const [forgotSent, setForgotSent] = useState(false);
   const siren = useRef<{ ctx: AudioContext; t: ReturnType<typeof setInterval> } | null>(null);
+  const snoozeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const startSiren = () => {
     if (siren.current) return;
@@ -55,12 +86,17 @@ export default function Home() {
     }, 400);
     osc.start();
     siren.current = { ctx, t };
+    const resume = () => {
+      ctx.resume();
+      document.removeEventListener("pointerdown", resume);
+    };
+    document.addEventListener("pointerdown", resume);
   };
 
   const stopSiren = () => {
     if (!siren.current) return;
     clearInterval(siren.current.t);
-    siren.current.ctx.close();
+    siren.current.ctx.close().catch(() => {});
     siren.current = null;
   };
 
@@ -72,25 +108,32 @@ export default function Home() {
   useEffect(() => {
     const load = async () => {
       const { data } = await supabase.from("cards").select("*").order("created_at");
-      const list = (data as Card[]) ?? [];
-      setCards(list);
+      setCards((data as Card[]) ?? []);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
       setAlarmTime(localStorage.getItem("ra_alarm") ?? "07:30");
-      if (localStorage.getItem("ra_pass") !== today()) {
-        setPhase("ringing");
-      } else {
-        setPhase("passed");
-      }
+      setPhase(localStorage.getItem("ra_pass") === today() ? "passed" : "ringing");
     };
     load();
   }, []);
 
   useEffect(() => {
+    const ch = supabase
+      .channel("study-room")
+      .on("presence", { event: "sync" }, () => {
+        setOnline(Math.max(1, Object.keys(ch.presenceState()).length));
+      })
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED") await ch.track({ t: Date.now() });
+      });
+    return () => {
+      ch.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
     const tick = setInterval(() => {
       const now = new Date();
-      setClock(
-        now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-      );
+      setClock(now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
       const hm = now.toTimeString().slice(0, 5);
       if (
         alarmSet &&
@@ -111,16 +154,35 @@ export default function Home() {
   }, [phase]);
 
   const beginQuiz = () => {
-    setQuiz(cards.slice(0, 5));
+    const sorted = [...cards].sort((x, y) => y.lapses - x.lapses);
+    setQuiz(sorted.slice(0, Math.min(5 + snoozes, sorted.length)));
     setQi(0);
     setInput("");
     setPhase("quiz");
   };
 
+  const snooze = () => {
+    setSnoozes((s) => s + 1);
+    setSnoozeLeft(SNOOZE_SECONDS);
+    setPhase("snoozed");
+    snoozeTimer.current = setInterval(() => {
+      setSnoozeLeft((s) => {
+        if (s <= 1) {
+          clearInterval(snoozeTimer.current!);
+          ring();
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+  };
+
   const submitAnswer = async () => {
     const card = quiz[qi];
+    if (!card) return;
     if (!matches(input, card.answer)) {
       setWrong(true);
+      await supabase.from("attempts").insert({ correct: false });
       setTimeout(() => setWrong(false), 700);
       return;
     }
@@ -137,6 +199,26 @@ export default function Home() {
       setStreak(next);
       setPhase("passed");
     }
+  };
+
+  const toggleForgot = (id: string) => {
+    setForgot((prev) => {
+      const next = new Set(prev);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  };
+
+  const submitForgot = async () => {
+    setForgotSent(true);
+    for (const id of forgot) {
+      const card = cards.find((c) => c.id === id);
+      if (!card) continue;
+      await supabase.from("cards").update({ lapses: card.lapses + 1 }).eq("id", id);
+    }
+    setCards(
+      cards.map((c) => (forgot.has(c.id) ? { ...c, lapses: c.lapses + 1 } : c))
+    );
   };
 
   const addCard = async () => {
@@ -159,30 +241,63 @@ export default function Home() {
   };
 
   if (phase === "loading") {
-    return (
-      <main className="flex-1 grid place-items-center text-zinc-500">loading…</main>
-    );
+    return <main className="flex-1 grid place-items-center text-zinc-500">loading…</main>;
   }
 
   if (phase === "ringing") {
     return (
-      <main className="animate-bg-alarm flex-1 grid place-items-center p-6">
-        <div className="text-center space-y-8">
-          <Bell className="animate-bell w-28 h-28 mx-auto text-red-500" />
+      <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
+        <Presence count={online} />
+        <div className="text-center space-y-8 animate-fade-up">
+          <div className="relative">
+            <Bell className="animate-bell w-32 h-32 mx-auto text-red-500 drop-shadow-[0_0_30px_rgba(239,68,68,0.6)]" />
+            <div className="absolute -right-12 top-1/2 -translate-y-1/2">
+              <Equalizer />
+            </div>
+          </div>
           <div>
-            <p className="font-mono text-6xl font-bold tracking-tight">{clock}</p>
-            <p className="mt-3 text-red-300 text-lg">
+            <p className="font-mono text-6xl md:text-7xl font-bold tracking-tight tabular-nums">
+              {clock}
+            </p>
+            <p className="mt-4 text-red-200/90 text-lg font-medium">
               Review due. The alarm does not stop until you remember.
             </p>
           </div>
-          <button
-            onClick={beginQuiz}
-            className="animate-ring-pulse rounded-full bg-red-500 px-12 py-5 text-2xl font-bold text-white hover:bg-red-400 transition"
-          >
-            DISMISS
-          </button>
-          <p className="text-sm text-red-400/80">
+          <div className="space-y-3">
+            <button
+              onClick={beginQuiz}
+              className="animate-ring-pulse rounded-full bg-red-500 px-14 py-5 text-2xl font-extrabold text-white tracking-wide hover:bg-red-400 transition active:scale-95"
+            >
+              DISMISS
+            </button>
+            <div>
+              <button
+                onClick={snooze}
+                className="rounded-full border border-red-800/60 px-6 py-2 text-sm text-red-300/80 hover:bg-red-950/50 transition"
+              >
+                snooze {SNOOZE_SECONDS}s — but +1 question
+              </button>
+            </div>
+          </div>
+          <p className="text-sm text-red-400/70">
             {cards.length} cards in today&apos;s review
+            {snoozes > 0 && ` · snoozed ${snoozes}× → +${snoozes} question${snoozes > 1 ? "s" : ""}`}
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  if (phase === "snoozed") {
+    return (
+      <main className="flex-1 grid place-items-center p-6 bg-zinc-950">
+        <Presence count={online} />
+        <div className="text-center space-y-6 animate-fade-up">
+          <p className="text-6xl">😴</p>
+          <p className="text-zinc-400 text-lg">snoozing… it&apos;ll be back</p>
+          <p className="font-mono text-5xl font-bold text-red-400 tabular-nums">{snoozeLeft}s</p>
+          <p className="text-sm text-zinc-600">
+            your quiz grew to {Math.min(5 + snoozes, cards.length)} questions
           </p>
         </div>
       </main>
@@ -191,20 +306,37 @@ export default function Home() {
 
   if (phase === "quiz") {
     const card = quiz[qi];
+    const pct = Math.round((qi / quiz.length) * 100);
     return (
-      <main className="animate-bg-alarm flex-1 grid place-items-center p-6">
-        <div className={`w-full max-w-md space-y-6 ${wrong ? "animate-shake" : ""}`}>
-          <div className="flex items-center justify-between text-sm text-red-300">
-            <span className="flex items-center gap-2">
-              <Bell className="w-4 h-4 animate-bell" /> still ringing…
-            </span>
-            <span>
-              {qi + 1} / {quiz.length}
-            </span>
+      <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
+        <Presence count={online} />
+        <div className={`w-full max-w-md space-y-6 animate-fade-up ${wrong ? "animate-shake" : ""}`}>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-sm text-red-200/80">
+              <span className="flex items-center gap-2">
+                <Bell className="w-4 h-4 animate-bell text-red-400" /> still ringing…
+              </span>
+              <span className="font-mono">
+                {qi + 1} / {quiz.length}
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-red-950 overflow-hidden">
+              <div
+                className="h-full bg-red-400 rounded-full transition-all duration-500"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
           </div>
-          <div className="rounded-2xl bg-zinc-900 border border-red-900 p-8 text-center">
-            <p className="text-sm text-zinc-500 mb-2">what does this mean?</p>
-            <p className="text-4xl font-bold">{card?.question}</p>
+          <div className="rounded-3xl bg-zinc-950/80 border border-red-900/60 p-10 text-center backdrop-blur">
+            <p className="text-xs uppercase tracking-widest text-zinc-500 mb-3">
+              what does this mean?
+            </p>
+            <p className="text-5xl font-bold leading-tight">{card?.question}</p>
+            {card && card.lapses > 0 && (
+              <p className="mt-3 text-xs text-amber-400/80">
+                you&apos;ve forgotten this {card.lapses}× before
+              </p>
+            )}
           </div>
           <form
             onSubmit={(e) => {
@@ -218,14 +350,16 @@ export default function Home() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="type the answer"
-              className="w-full rounded-xl bg-zinc-900 border border-zinc-700 focus:border-red-500 outline-none px-4 py-4 text-lg text-center"
+              className="w-full rounded-2xl bg-zinc-950/80 border border-zinc-700 focus:border-red-400 outline-none px-5 py-4 text-lg text-center transition"
             />
-            <button className="w-full rounded-xl bg-red-500 py-4 font-bold text-white hover:bg-red-400 transition">
+            <button className="w-full rounded-2xl bg-red-500 py-4 font-bold text-lg text-white hover:bg-red-400 transition active:scale-[0.98]">
               ANSWER
             </button>
           </form>
           {wrong && (
-            <p className="text-center text-red-400">wrong — the alarm keeps ringing</p>
+            <p className="text-center text-red-300 animate-fade-up">
+              wrong — the alarm keeps ringing
+            </p>
           )}
         </div>
       </main>
@@ -233,90 +367,150 @@ export default function Home() {
   }
 
   return (
-    <main className="flex-1 p-6 max-w-2xl mx-auto w-full space-y-10 py-10">
-      <header className="text-center space-y-2">
-        <Bell className="w-12 h-12 mx-auto text-red-500" />
-        <h1 className="text-3xl font-bold">Recall Alarm</h1>
-        <p className="text-zinc-400">
-          It only stops ringing when you prove you remember.
-        </p>
-        <p className="font-mono text-2xl text-zinc-500">{clock}</p>
-      </header>
+    <main className="calm-glow flex-1 p-6">
+      <Presence count={online} />
+      <div className="max-w-2xl mx-auto w-full space-y-8 py-10">
+        <header className="text-center space-y-3 animate-fade-up">
+          <div className="animate-pop inline-grid place-items-center w-20 h-20 rounded-full bg-emerald-500/15 border border-emerald-500/30">
+            <svg viewBox="0 0 24 24" className="w-10 h-10 text-emerald-400" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path d="M4 12.5l5 5L20 6.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </div>
+          <h1 className="text-3xl font-bold tracking-tight">Recall Alarm</h1>
+          <p className="text-zinc-400">silenced. see you tomorrow.</p>
+          <p className="font-mono text-xl text-zinc-600 tabular-nums">{clock}</p>
+        </header>
 
-      <section className="rounded-2xl bg-zinc-900 border border-zinc-800 p-6 text-center space-y-2">
-        <p className="text-5xl">🔥 {streak}</p>
-        <p className="text-zinc-400">day streak — review done for today</p>
-        <button
-          onClick={ring}
-          className="mt-2 rounded-full border border-red-800 px-6 py-2 text-red-400 hover:bg-red-950 transition"
-        >
-          test the alarm
-        </button>
-      </section>
+        <section className="grid grid-cols-2 gap-4 animate-fade-up">
+          <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
+            <p className="text-4xl font-bold text-orange-400">🔥 {streak}</p>
+            <p className="mt-1 text-sm text-zinc-500">day streak</p>
+          </div>
+          <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
+            <p className="text-4xl font-bold">{cards.length}</p>
+            <p className="mt-1 text-sm text-zinc-500">cards in deck</p>
+          </div>
+        </section>
 
-      <section className="rounded-2xl bg-zinc-900 border border-zinc-800 p-6 space-y-4">
-        <h2 className="font-bold text-lg">Morning alarm</h2>
-        <div className="flex items-center gap-3">
-          <input
-            type="time"
-            value={alarmTime}
-            onChange={(e) => saveAlarm(e.target.value)}
-            className="rounded-lg bg-zinc-800 border border-zinc-700 px-4 py-2 text-lg font-mono"
-          />
-          <button
-            onClick={() => {
-              setAlarmSet(!alarmSet);
-              if (!alarmSet && "Notification" in window) Notification.requestPermission();
-            }}
-            className={`rounded-lg px-4 py-2 font-semibold transition ${
-              alarmSet ? "bg-red-500 text-white" : "bg-zinc-800 text-zinc-300"
-            }`}
-          >
-            {alarmSet ? "armed" : "arm alarm"}
-          </button>
-        </div>
-        <p className="text-sm text-zinc-500">
-          Keep this tab open — when the time hits, it rings and locks until you pass
-          the quiz.
-        </p>
-      </section>
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-lg">Did you forget these?</h2>
+            <span className="text-xs text-zinc-500">honesty check</span>
+          </div>
+          <p className="text-sm text-zinc-500">
+            Check the ones you already forgot — they&apos;ll come back first tomorrow.
+          </p>
+          <ul className="space-y-2">
+            {quiz.map((c) => (
+              <li key={c.id}>
+                <label className="flex items-center gap-3 rounded-xl bg-zinc-950/60 border border-zinc-800 px-4 py-3 cursor-pointer hover:border-zinc-600 transition">
+                  <input
+                    type="checkbox"
+                    checked={forgot.has(c.id)}
+                    disabled={forgotSent}
+                    onChange={() => toggleForgot(c.id)}
+                    className="w-5 h-5 rounded accent-red-500"
+                  />
+                  <span className="flex-1">{c.question}</span>
+                  <span className="text-zinc-500 text-sm">{c.answer}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+          {!forgotSent ? (
+            <button
+              onClick={submitForgot}
+              disabled={forgot.size === 0}
+              className="w-full rounded-xl bg-zinc-800 py-3 font-semibold text-zinc-200 hover:bg-zinc-700 transition disabled:opacity-40"
+            >
+              mark {forgot.size > 0 ? `${forgot.size} ` : ""}as forgotten
+            </button>
+          ) : (
+            <p className="text-center text-sm text-amber-400/90">
+              noted — they&apos;re first in tomorrow&apos;s quiz
+            </p>
+          )}
+        </section>
 
-      <section className="rounded-2xl bg-zinc-900 border border-zinc-800 p-6 space-y-4">
-        <h2 className="font-bold text-lg">Add a card — what did you study today?</h2>
-        <div className="flex gap-3">
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="사과"
-            className="flex-1 rounded-lg bg-zinc-800 border border-zinc-700 px-4 py-3"
-          />
-          <input
-            value={a}
-            onChange={(e) => setA(e.target.value)}
-            placeholder="apple"
-            className="flex-1 rounded-lg bg-zinc-800 border border-zinc-700 px-4 py-3"
-          />
-          <button
-            onClick={addCard}
-            disabled={adding}
-            className="rounded-lg bg-red-500 px-6 font-bold text-white hover:bg-red-400 transition disabled:opacity-50"
-          >
-            +
-          </button>
-        </div>
-        <ul className="divide-y divide-zinc-800 text-sm">
-          {cards.map((c) => (
-            <li key={c.id} className="py-2 flex justify-between">
-              <span>{c.question}</span>
-              <span className="text-zinc-500">{c.answer}</span>
-            </li>
-          ))}
-        </ul>
-      </section>
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
+          <h2 className="font-bold text-lg">Tomorrow&apos;s alarm</h2>
+          <div className="flex items-center gap-3">
+            <input
+              type="time"
+              value={alarmTime}
+              onChange={(e) => saveAlarm(e.target.value)}
+              className="rounded-xl bg-zinc-950 border border-zinc-700 px-4 py-2.5 text-lg font-mono"
+            />
+            <button
+              onClick={() => {
+                setAlarmSet(!alarmSet);
+                if (!alarmSet && "Notification" in window) Notification.requestPermission();
+              }}
+              className={`rounded-xl px-5 py-2.5 font-semibold transition ${
+                alarmSet
+                  ? "bg-red-500 text-white"
+                  : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+              }`}
+            >
+              {alarmSet ? "armed" : "arm alarm"}
+            </button>
+            <button
+              onClick={ring}
+              className="ml-auto rounded-xl border border-red-900 px-4 py-2.5 text-sm text-red-400 hover:bg-red-950/60 transition"
+            >
+              test
+            </button>
+          </div>
+          <p className="text-sm text-zinc-600">
+            Keep the tab open — at {alarmTime} it rings and locks until you pass.
+          </p>
+        </section>
 
-      <footer className="text-center text-xs text-zinc-600">
-        powered by supabase — every card & attempt is a real row in postgres
-      </footer>
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
+          <h2 className="font-bold text-lg">Add a card — what did you study today?</h2>
+          <div className="flex gap-3">
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="사과"
+              className="flex-1 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+            />
+            <input
+              value={a}
+              onChange={(e) => setA(e.target.value)}
+              placeholder="apple"
+              className="flex-1 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+            />
+            <button
+              onClick={addCard}
+              disabled={adding}
+              className="rounded-xl bg-red-500 px-6 font-bold text-white text-lg hover:bg-red-400 transition disabled:opacity-50"
+            >
+              +
+            </button>
+          </div>
+          <ul className="divide-y divide-zinc-800/60 text-sm">
+            {cards.map((c) => (
+              <li key={c.id} className="py-2.5 flex justify-between items-center">
+                <span>{c.question}</span>
+                <span className="flex items-center gap-3">
+                  <span className="text-zinc-500">{c.answer}</span>
+                  {c.lapses > 0 && (
+                    <span className="text-xs rounded-full bg-amber-500/10 text-amber-400 px-2 py-0.5">
+                      forgot {c.lapses}×
+                    </span>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <footer className="text-center text-xs text-zinc-600 space-y-1 pb-4">
+          <p>the alarm that only stops when you prove you remember</p>
+          <p className="text-zinc-700">supabase · database + realtime presence</p>
+        </footer>
+      </div>
     </main>
   );
 }
