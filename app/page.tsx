@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "@/lib/supabase";
 
 type Card = { id: string; question: string; answer: string; lapses: number };
-type Phase = "loading" | "ringing" | "snoozed" | "quiz" | "passed";
+type CheckItem = { id: string; label: string };
+type Phase = "loading" | "ringing" | "snoozed" | "quiz" | "checklist" | "passed";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const SNOOZE_SECONDS = 20;
@@ -51,6 +52,7 @@ function Presence({ count }: { count: number }) {
 export default function Home() {
   const [phase, setPhase] = useState<Phase>("loading");
   const [cards, setCards] = useState<Card[]>([]);
+  const [items, setItems] = useState<CheckItem[]>([]);
   const [quiz, setQuiz] = useState<Card[]>([]);
   const [qi, setQi] = useState(0);
   const [input, setInput] = useState("");
@@ -62,11 +64,13 @@ export default function Home() {
   const [q, setQ] = useState("");
   const [a, setA] = useState("");
   const [adding, setAdding] = useState(false);
+  const [newItem, setNewItem] = useState("");
   const [online, setOnline] = useState(1);
   const [snoozes, setSnoozes] = useState(0);
   const [snoozeLeft, setSnoozeLeft] = useState(0);
   const [forgot, setForgot] = useState<Set<string>>(new Set());
   const [forgotSent, setForgotSent] = useState(false);
+  const [checked, setChecked] = useState<Set<string>>(new Set());
   const siren = useRef<{ ctx: AudioContext; t: ReturnType<typeof setInterval> } | null>(null);
   const snoozeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -107,8 +111,12 @@ export default function Home() {
 
   useEffect(() => {
     const load = async () => {
-      const { data } = await supabase.from("cards").select("*").order("created_at");
-      setCards((data as Card[]) ?? []);
+      const [{ data: cardData }, { data: itemData }] = await Promise.all([
+        supabase.from("cards").select("*").order("created_at"),
+        supabase.from("checklist").select("*").order("created_at"),
+      ]);
+      setCards((cardData as Card[]) ?? []);
+      setItems((itemData as CheckItem[]) ?? []);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
       setAlarmTime(localStorage.getItem("ra_alarm") ?? "07:30");
       setPhase(localStorage.getItem("ra_pass") === today() ? "passed" : "ringing");
@@ -148,7 +156,7 @@ export default function Home() {
   }, [alarmTime, alarmSet, phase]);
 
   useEffect(() => {
-    if (phase === "ringing") startSiren();
+    if (phase === "ringing" || phase === "quiz" || phase === "checklist") startSiren();
     else stopSiren();
     return stopSiren;
   }, [phase]);
@@ -158,7 +166,8 @@ export default function Home() {
     setQuiz(sorted.slice(0, Math.min(5 + snoozes, sorted.length)));
     setQi(0);
     setInput("");
-    setPhase("quiz");
+    setPhase(cards.length ? "quiz" : "checklist");
+    setChecked(new Set());
   };
 
   const snooze = () => {
@@ -177,6 +186,16 @@ export default function Home() {
     }, 1000);
   };
 
+  const finishPass = () => {
+    const last = localStorage.getItem("ra_pass");
+    const yesterday = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
+    const next = last === yesterday ? streak + 1 : 1;
+    localStorage.setItem("ra_pass", today());
+    localStorage.setItem("ra_streak", String(next));
+    setStreak(next);
+    setPhase("passed");
+  };
+
   const submitAnswer = async () => {
     const card = quiz[qi];
     if (!card) return;
@@ -190,15 +209,20 @@ export default function Home() {
     if (qi + 1 < quiz.length) {
       setQi(qi + 1);
       setInput("");
+    } else if (items.length) {
+      setChecked(new Set());
+      setPhase("checklist");
     } else {
-      const last = localStorage.getItem("ra_pass");
-      const yesterday = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
-      const next = last === yesterday ? streak + 1 : 1;
-      localStorage.setItem("ra_pass", today());
-      localStorage.setItem("ra_streak", String(next));
-      setStreak(next);
-      setPhase("passed");
+      finishPass();
     }
+  };
+
+  const toggleCheck = (id: string) => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
   };
 
   const toggleForgot = (id: string) => {
@@ -216,9 +240,7 @@ export default function Home() {
       if (!card) continue;
       await supabase.from("cards").update({ lapses: card.lapses + 1 }).eq("id", id);
     }
-    setCards(
-      cards.map((c) => (forgot.has(c.id) ? { ...c, lapses: c.lapses + 1 } : c))
-    );
+    setCards(cards.map((c) => (forgot.has(c.id) ? { ...c, lapses: c.lapses + 1 } : c)));
   };
 
   const addCard = async () => {
@@ -233,6 +255,22 @@ export default function Home() {
     setQ("");
     setA("");
     setAdding(false);
+  };
+
+  const addItem = async () => {
+    if (!newItem.trim()) return;
+    const { data } = await supabase
+      .from("checklist")
+      .insert({ label: newItem.trim() })
+      .select()
+      .single();
+    if (data) setItems([...items, data as CheckItem]);
+    setNewItem("");
+  };
+
+  const removeItem = async (id: string) => {
+    setItems(items.filter((i) => i.id !== id));
+    await supabase.from("checklist").delete().eq("id", id);
   };
 
   const saveAlarm = (v: string) => {
@@ -251,7 +289,7 @@ export default function Home() {
         <div className="text-center space-y-8 animate-fade-up">
           <div className="relative">
             <Bell className="animate-bell w-32 h-32 mx-auto text-red-500 drop-shadow-[0_0_30px_rgba(239,68,68,0.6)]" />
-            <div className="absolute -right-12 top-1/2 -translate-y-1/2">
+            <div className="absolute -right-12 top-1/2 -translate-y-1/2 hidden sm:block">
               <Equalizer />
             </div>
           </div>
@@ -280,7 +318,7 @@ export default function Home() {
             </div>
           </div>
           <p className="text-sm text-red-400/70">
-            {cards.length} cards in today&apos;s review
+            {cards.length} words + {items.length} leaving checks today
             {snoozes > 0 && ` · snoozed ${snoozes}× → +${snoozes} question${snoozes > 1 ? "s" : ""}`}
           </p>
         </div>
@@ -314,7 +352,7 @@ export default function Home() {
           <div className="space-y-2">
             <div className="flex items-center justify-between text-sm text-red-200/80">
               <span className="flex items-center gap-2">
-                <Bell className="w-4 h-4 animate-bell text-red-400" /> still ringing…
+                <Bell className="w-4 h-4 animate-bell text-red-400" /> step 1 of 2 — recall the words
               </span>
               <span className="font-mono">
                 {qi + 1} / {quiz.length}
@@ -366,6 +404,65 @@ export default function Home() {
     );
   }
 
+  if (phase === "checklist") {
+    const left = items.length - checked.size;
+    return (
+      <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
+        <Presence count={online} />
+        <div className="w-full max-w-md space-y-6 animate-fade-up">
+          <div className="flex items-center justify-between text-sm text-red-200/80">
+            <span className="flex items-center gap-2">
+              <Bell className="w-4 h-4 animate-bell text-red-400" /> step 2 of 2 — before you leave
+            </span>
+            <span className="font-mono">{left} left</span>
+          </div>
+          <div className="rounded-3xl bg-zinc-950/80 border border-red-900/60 p-6 backdrop-blur space-y-3">
+            <p className="text-center text-red-200/90 font-medium">
+              You can&apos;t silence this until every box is ticked. No swiping away.
+            </p>
+            <ul className="space-y-2 pt-2">
+              {items.map((item) => {
+                const on = checked.has(item.id);
+                return (
+                  <li key={item.id}>
+                    <button
+                      onClick={() => toggleCheck(item.id)}
+                      className={`w-full flex items-center gap-3 rounded-xl border px-4 py-3.5 text-left transition active:scale-[0.99] ${
+                        on
+                          ? "bg-emerald-950/40 border-emerald-700/50 text-emerald-200"
+                          : "bg-zinc-900/60 border-zinc-700 hover:border-zinc-500"
+                      }`}
+                    >
+                      <span
+                        className={`grid place-items-center w-6 h-6 rounded-md border-2 transition ${
+                          on ? "bg-emerald-500 border-emerald-500" : "border-zinc-600"
+                        }`}
+                      >
+                        {on && (
+                          <svg viewBox="0 0 24 24" className="w-4 h-4 text-white" fill="none" stroke="currentColor" strokeWidth="3">
+                            <path d="M4 12.5l5 5L20 6.5" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                      </span>
+                      <span className={on ? "line-through opacity-70" : ""}>{item.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+          <button
+            onClick={finishPass}
+            disabled={left > 0}
+            className="w-full rounded-2xl bg-red-500 py-4 font-bold text-lg text-white hover:bg-red-400 transition active:scale-[0.98] disabled:opacity-40 disabled:hover:bg-red-500"
+          >
+            {left > 0 ? `${left} thing${left > 1 ? "s" : ""} still unchecked` : "SILENCE THE ALARM"}
+          </button>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="calm-glow flex-1 p-6">
       <Presence count={online} />
@@ -381,27 +478,31 @@ export default function Home() {
           <p className="font-mono text-xl text-zinc-600 tabular-nums">{clock}</p>
         </header>
 
-        <section className="grid grid-cols-2 gap-4 animate-fade-up">
+        <section className="grid grid-cols-3 gap-4 animate-fade-up">
           <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
             <p className="text-4xl font-bold text-orange-400">🔥 {streak}</p>
             <p className="mt-1 text-sm text-zinc-500">day streak</p>
           </div>
           <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
             <p className="text-4xl font-bold">{cards.length}</p>
-            <p className="mt-1 text-sm text-zinc-500">cards in deck</p>
+            <p className="mt-1 text-sm text-zinc-500">words</p>
+          </div>
+          <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-5 text-center">
+            <p className="text-4xl font-bold">{items.length}</p>
+            <p className="mt-1 text-sm text-zinc-500">leaving checks</p>
           </div>
         </section>
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
           <div className="flex items-center justify-between">
-            <h2 className="font-bold text-lg">Did you forget these?</h2>
+            <h2 className="font-bold text-lg">Forgot any of the words?</h2>
             <span className="text-xs text-zinc-500">honesty check</span>
           </div>
           <p className="text-sm text-zinc-500">
-            Check the ones you already forgot — they&apos;ll come back first tomorrow.
+            Tick the ones that already slipped — they&apos;ll come back first tomorrow.
           </p>
           <ul className="space-y-2">
-            {quiz.map((c) => (
+            {(quiz.length ? quiz : cards.slice(0, 5)).map((c) => (
               <li key={c.id}>
                 <label className="flex items-center gap-3 rounded-xl bg-zinc-950/60 border border-zinc-800 px-4 py-3 cursor-pointer hover:border-zinc-600 transition">
                   <input
@@ -430,6 +531,46 @@ export default function Home() {
               noted — they&apos;re first in tomorrow&apos;s quiz
             </p>
           )}
+        </section>
+
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-lg">Before you leave</h2>
+            <span className="text-xs text-zinc-500">must check all to silence the alarm</span>
+          </div>
+          <ul className="space-y-2">
+            {items.map((item) => (
+              <li
+                key={item.id}
+                className="flex items-center gap-3 rounded-xl bg-zinc-950/60 border border-zinc-800 px-4 py-3 group"
+              >
+                <span className="w-2 h-2 rounded-full bg-red-400/70" />
+                <span className="flex-1">{item.label}</span>
+                <button
+                  onClick={() => removeItem(item.id)}
+                  className="text-zinc-600 hover:text-red-400 transition opacity-0 group-hover:opacity-100"
+                  aria-label={`remove ${item.label}`}
+                >
+                  ✕
+                </button>
+              </li>
+            ))}
+          </ul>
+          <div className="flex gap-3">
+            <input
+              value={newItem}
+              onChange={(e) => setNewItem(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && addItem()}
+              placeholder="e.g. turn the stove off"
+              className="flex-1 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+            />
+            <button
+              onClick={addItem}
+              className="rounded-xl bg-red-500 px-6 font-bold text-white text-lg hover:bg-red-400 transition"
+            >
+              +
+            </button>
+          </div>
         </section>
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
@@ -467,7 +608,7 @@ export default function Home() {
         </section>
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
-          <h2 className="font-bold text-lg">Add a card — what did you study today?</h2>
+          <h2 className="font-bold text-lg">Add a word — what did you study today?</h2>
           <div className="flex gap-3">
             <input
               value={q}
