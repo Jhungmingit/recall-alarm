@@ -332,6 +332,11 @@ export default function Home() {
     await supabase.from("checklist").delete().eq("id", id);
   };
 
+  const removeCard = async (id: string) => {
+    setCards(cards.filter((c) => c.id !== id));
+    await supabase.from("cards").delete().eq("id", id);
+  };
+
   const ringLabel =
     mode === "quiz"
       ? "words review due — prove you remember"
@@ -733,7 +738,7 @@ export default function Home() {
           </div>
           <ul className="divide-y divide-zinc-800/60 text-sm">
             {cards.map((c) => (
-              <li key={c.id} className="py-2.5 flex justify-between items-center">
+              <li key={c.id} className="py-2.5 flex justify-between items-center group">
                 <span>{c.question}</span>
                 <span className="flex items-center gap-3">
                   <span className="text-zinc-500">{c.answer}</span>
@@ -742,6 +747,13 @@ export default function Home() {
                       forgot {c.lapses}×
                     </span>
                   )}
+                  <button
+                    onClick={() => removeCard(c.id)}
+                    className="text-zinc-600 hover:text-red-400 transition opacity-0 group-hover:opacity-100"
+                    aria-label={`remove ${c.question}`}
+                  >
+                    ✕
+                  </button>
                 </span>
               </li>
             ))}
