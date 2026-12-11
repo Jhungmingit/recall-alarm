@@ -19,6 +19,23 @@ const DEFAULT_ALARMS: Alarm[] = [
   { id: "a2", type: "checklist", time: "08:45", armed: false },
 ];
 
+const STARTER_CARDS = [
+  { question: "사과", answer: "apple" },
+  { question: "학교", answer: "school" },
+  { question: "물", answer: "water" },
+  { question: "고양이", answer: "cat" },
+  { question: "감사합니다", answer: "thank you" },
+];
+
+const STARTER_ITEMS = [
+  "turn the heater off",
+  "laptop packed",
+  "keys",
+  "wallet",
+  "windows closed",
+  "charger",
+];
+
 function matches(input: string, answer: string) {
   const norm = (s: string) => s.trim().toLowerCase();
   return answer
@@ -151,12 +168,25 @@ export default function Home() {
 
   useEffect(() => {
     const load = async () => {
+      const { data: sess } = await supabase.auth.getSession();
+      if (!sess.session) await supabase.auth.signInAnonymously();
       const [{ data: cardData }, { data: itemData }] = await Promise.all([
         supabase.from("cards").select("*").order("created_at"),
         supabase.from("checklist").select("*").order("created_at"),
       ]);
-      const cardList = (cardData as Card[]) ?? [];
-      const itemList = (itemData as CheckItem[]) ?? [];
+      let cardList = (cardData as Card[]) ?? [];
+      let itemList = (itemData as CheckItem[]) ?? [];
+      if (!cardList.length) {
+        const { data } = await supabase.from("cards").insert(STARTER_CARDS).select();
+        cardList = (data as Card[]) ?? [];
+      }
+      if (!itemList.length) {
+        const { data } = await supabase
+          .from("checklist")
+          .insert(STARTER_ITEMS.map((label) => ({ label })))
+          .select();
+        itemList = (data as CheckItem[]) ?? [];
+      }
       setCards(cardList);
       setItems(itemList);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
