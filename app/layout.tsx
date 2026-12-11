@@ -14,6 +14,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "RecallAlarm",
+  manifest: "/manifest.webmanifest",
   description:
     "The alarm that only stops when you prove you remember. Pass a quiz on yesterday's words, then tick off everything you need before you leave.",
 };

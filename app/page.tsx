@@ -2,6 +2,34 @@
 
 import { useEffect, useRef, useState } from "react";
 import { supabase } from "@/lib/supabase";
+import { Capacitor } from "@capacitor/core";
+import { LocalNotifications } from "@capacitor/local-notifications";
+
+const isNative = Capacitor.isNativePlatform();
+const notifId = (alarmId: string) =>
+  [...alarmId].reduce((a, c) => a * 31 + c.charCodeAt(0), 7) % 2147483647;
+
+async function scheduleAlarm(al: { id: string; type: "quiz" | "checklist"; time: string }) {
+  if (!isNative) return;
+  await LocalNotifications.requestPermissions();
+  const [h, m] = al.time.split(":").map(Number);
+  await LocalNotifications.schedule({
+    notifications: [
+      {
+        id: notifId(al.id),
+        title: al.type === "quiz" ? "Words review due" : "Before you leave",
+        body: "RecallAlarm is ringing — clear your check to silence it",
+        schedule: { every: "day", on: { hour: h, minute: m } },
+        extra: { type: al.type },
+      },
+    ],
+  });
+}
+
+async function cancelAlarm(id: string) {
+  if (!isNative) return;
+  await LocalNotifications.cancel({ notifications: [{ id: notifId(id) }] });
+}
 
 type Card = { id: string; question: string; answer: string; lapses: number };
 type CheckItem = { id: string; label: string };
@@ -99,6 +127,10 @@ export default function Home() {
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [ringLeft, setRingLeft] = useState(RING_LIMIT);
   const [gaveUp, setGaveUp] = useState(false);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [isAnon, setIsAnon] = useState(true);
+  const [emailInput, setEmailInput] = useState("");
+  const [linkSent, setLinkSent] = useState(false);
   const siren = useRef<{ ctx: AudioContext; t: ReturnType<typeof setInterval> } | null>(null);
   const snoozeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const ringStart = useRef<number | null>(null);
@@ -155,8 +187,14 @@ export default function Home() {
     localStorage.setItem("ra_alarms", JSON.stringify(next));
   };
 
-  const patchAlarm = (id: string, patch: Partial<Alarm>) =>
-    saveAlarms(alarms.map((al) => (al.id === id ? { ...al, ...patch } : al)));
+  const patchAlarm = (id: string, patch: Partial<Alarm>) => {
+    const next = alarms.map((al) => (al.id === id ? { ...al, ...patch } : al));
+    saveAlarms(next);
+    const al = next.find((a) => a.id === id);
+    if (!al) return;
+    if (patch.armed === true || (al.armed && (patch.time || patch.type))) scheduleAlarm(al);
+    if (patch.armed === false) cancelAlarm(id);
+  };
 
   const addAlarm = () =>
     saveAlarms([
@@ -164,12 +202,20 @@ export default function Home() {
       { id: `a${Date.now()}`, type: "quiz", time: "12:00", armed: false },
     ]);
 
-  const removeAlarm = (id: string) => saveAlarms(alarms.filter((al) => al.id !== id));
+  const removeAlarm = (id: string) => {
+    cancelAlarm(id);
+    saveAlarms(alarms.filter((al) => al.id !== id));
+  };
 
   useEffect(() => {
     const load = async () => {
       const { data: sess } = await supabase.auth.getSession();
       if (!sess.session) await supabase.auth.signInAnonymously();
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      setUserEmail(user?.email ?? null);
+      setIsAnon(user?.is_anonymous ?? true);
       const [{ data: cardData }, { data: itemData }] = await Promise.all([
         supabase.from("cards").select("*").order("created_at"),
         supabase.from("checklist").select("*").order("created_at"),
@@ -203,6 +249,11 @@ export default function Home() {
       setPhase("passed");
     };
     load();
+    if (isNative) {
+      LocalNotifications.addListener("localNotificationActionPerformed", (e) => {
+        ring(e.notification.extra?.type === "checklist" ? "checklist" : "quiz");
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -365,6 +416,21 @@ export default function Home() {
   const removeCard = async (id: string) => {
     setCards(cards.filter((c) => c.id !== id));
     await supabase.from("cards").delete().eq("id", id);
+  };
+
+  const sendLink = async () => {
+    const email = emailInput.trim();
+    if (!email) return;
+    if (isAnon) {
+      // upgrading an anonymous account keeps the same user id — data carries over
+      await supabase.auth.updateUser({ email });
+    } else {
+      await supabase.auth.signInWithOtp({
+        email,
+        options: { emailRedirectTo: window.location.origin },
+      });
+    }
+    setLinkSent(true);
   };
 
   const ringLabel =
@@ -705,6 +771,47 @@ export default function Home() {
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
           <div className="flex items-center justify-between">
+            <h2 className="font-bold text-lg">Sync across devices</h2>
+            <span className="text-xs text-zinc-500">
+              {isAnon ? "guest account" : "signed in"}
+            </span>
+          </div>
+          {userEmail ? (
+            <p className="text-sm text-emerald-400">
+              linked to {userEmail} — your data follows you on every device
+            </p>
+          ) : linkSent ? (
+            <p className="text-sm text-emerald-400">
+              check your inbox — tap the link to lock this account to your email
+            </p>
+          ) : (
+            <>
+              <p className="text-sm text-zinc-500">
+                Your deck is on a guest account right now. Add your email to keep it
+                on every device — nothing is lost.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <input
+                  type="email"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && sendLink()}
+                  placeholder="you@email.com"
+                  className="flex-1 min-w-0 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+                />
+                <button
+                  onClick={sendLink}
+                  className="rounded-xl bg-red-500 px-5 font-bold text-white hover:bg-red-400 transition"
+                >
+                  link
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
+          <div className="flex items-center justify-between">
             <h2 className="font-bold text-lg">Before you leave</h2>
             <span className="text-xs text-zinc-500">must check all to silence the alarm</span>
           </div>
@@ -726,13 +833,13 @@ export default function Home() {
               </li>
             ))}
           </ul>
-          <div className="flex gap-3">
+          <div className="flex flex-col sm:flex-row gap-3">
             <input
               value={newItem}
               onChange={(e) => setNewItem(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && addItem()}
               placeholder="e.g. turn the stove off"
-              className="flex-1 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+              className="flex-1 min-w-0 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
             />
             <button
               onClick={addItem}
@@ -745,18 +852,18 @@ export default function Home() {
 
         <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
           <h2 className="font-bold text-lg">Add a word — what did you study today?</h2>
-          <div className="flex gap-3">
+          <div className="flex flex-col sm:flex-row gap-3">
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder="사과"
-              className="flex-1 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+              className="flex-1 min-w-0 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
             />
             <input
               value={a}
               onChange={(e) => setA(e.target.value)}
               placeholder="apple"
-              className="flex-1 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
+              className="flex-1 min-w-0 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-red-400 outline-none px-4 py-3 transition"
             />
             <button
               onClick={addCard}
