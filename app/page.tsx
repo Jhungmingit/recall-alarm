@@ -36,7 +36,7 @@ type CheckItem = { id: string; label: string };
 type AlarmType = "quiz" | "checklist";
 type Alarm = { id: string; type: AlarmType; time: string; armed: boolean };
 type Phase = "loading" | "ringing" | "snoozed" | "quiz" | "checklist" | "passed";
-type Mode = AlarmType | "both";
+type Mode = AlarmType;
 
 const today = () => new Date().toISOString().slice(0, 10);
 const SNOOZE_SECONDS = 20;
@@ -105,7 +105,7 @@ function Presence({ count }: { count: number }) {
 
 export default function Home() {
   const [phase, setPhase] = useState<Phase>("loading");
-  const [mode, setMode] = useState<Mode>("both");
+  const [mode, setMode] = useState<Mode>("quiz");
   const [cards, setCards] = useState<Card[]>([]);
   const [items, setItems] = useState<CheckItem[]>([]);
   const [alarms, setAlarms] = useState<Alarm[]>(DEFAULT_ALARMS);
@@ -127,6 +127,8 @@ export default function Home() {
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [ringLeft, setRingLeft] = useState(RING_LIMIT);
   const [gaveUp, setGaveUp] = useState(false);
+  const [sound, setSound] = useState<"beep" | "siren" | "chime">("beep");
+  const soundRef = useRef<"beep" | "siren" | "chime">("beep");
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [isAnon, setIsAnon] = useState(true);
   const [emailInput, setEmailInput] = useState("");
@@ -141,15 +143,36 @@ export default function Home() {
     const ctx = new AudioContext();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = "square";
     gain.gain.value = 0.08;
     osc.connect(gain).connect(ctx.destination);
-    let hi = true;
-    osc.frequency.value = 880;
-    const t = setInterval(() => {
-      hi = !hi;
-      osc.frequency.value = hi ? 880 : 620;
-    }, 400);
+    let t: ReturnType<typeof setInterval>;
+    if (soundRef.current === "siren") {
+      osc.type = "sine";
+      let f = 600, d = 20;
+      osc.frequency.value = f;
+      t = setInterval(() => {
+        f += d;
+        if (f >= 1200 || f <= 600) d = -d;
+        osc.frequency.value = f;
+      }, 50);
+    } else if (soundRef.current === "chime") {
+      osc.type = "triangle";
+      const notes = [523, 659, 784];
+      let i = 0;
+      osc.frequency.value = notes[0];
+      t = setInterval(() => {
+        i = (i + 1) % notes.length;
+        osc.frequency.value = notes[i];
+      }, 350);
+    } else {
+      osc.type = "square";
+      let hi = true;
+      osc.frequency.value = 880;
+      t = setInterval(() => {
+        hi = !hi;
+        osc.frequency.value = hi ? 880 : 620;
+      }, 400);
+    }
     osc.start();
     siren.current = { ctx, t };
     const resume = () => {
@@ -236,6 +259,11 @@ export default function Home() {
       setCards(cardList);
       setItems(itemList);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
+      const s = localStorage.getItem("ra_sound");
+      if (s === "siren" || s === "chime" || s === "beep") {
+        setSound(s);
+        soundRef.current = s;
+      }
       const saved = localStorage.getItem("ra_alarms");
       if (saved) {
         try {
@@ -367,9 +395,6 @@ export default function Home() {
     if (qi + 1 < quiz.length) {
       setQi(qi + 1);
       setInput("");
-    } else if (mode === "both" && items.length) {
-      setChecked(new Set());
-      setPhase("checklist");
     } else {
       finishPass();
     }
@@ -418,6 +443,16 @@ export default function Home() {
     await supabase.from("cards").delete().eq("id", id);
   };
 
+  const changeSound = (s: "beep" | "siren" | "chime") => {
+    setSound(s);
+    soundRef.current = s;
+    localStorage.setItem("ra_sound", s);
+    if (siren.current) {
+      stopSiren();
+      startSiren();
+    }
+  };
+
   const sendLink = async () => {
     const email = emailInput.trim();
     if (!email) return;
@@ -436,9 +471,7 @@ export default function Home() {
   const ringLabel =
     mode === "quiz"
       ? "words review due — prove you remember"
-      : mode === "checklist"
-        ? "leaving check due — tick everything before you go"
-        : "review due — words first, then the checklist";
+      : "leaving check due — tick everything before you go";
 
   if (phase === "loading") {
     return <main className="flex-1 grid place-items-center text-zinc-500">loading…</main>;
@@ -478,10 +511,9 @@ export default function Home() {
             </div>
           </div>
           <p className="text-sm text-red-400/70">
-            {mode !== "checklist" && `${Math.min(5 + snoozes, cards.length)} words`}
-            {mode === "both" && " + "}
-            {mode !== "quiz" && `${items.length} leaving checks`}
-            {mode === "quiz" && " today"}
+            {mode === "quiz"
+              ? `${Math.min(5 + snoozes, cards.length)} words today`
+              : `${items.length} leaving checks`}
             {snoozes > 0 && ` · snoozed ${snoozes}×`}
           </p>
           <p className="text-xs text-red-500/50 font-mono">
@@ -510,7 +542,6 @@ export default function Home() {
 
   if (phase === "quiz") {
     const card = quiz[qi];
-    const total = mode === "both" && items.length ? 2 : 1;
     const pct = Math.round((qi / quiz.length) * 100);
     return (
       <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
@@ -520,7 +551,7 @@ export default function Home() {
             <div className="flex items-center justify-between text-sm text-red-200/80">
               <span className="flex items-center gap-2">
                 <Bell className="w-4 h-4 animate-bell text-red-400" />
-                {total === 2 ? "step 1 of 2 — recall the words" : "recall the words"}
+                "recall the words"
               </span>
               <span className="font-mono">
                 {qi + 1} / {quiz.length}
@@ -574,7 +605,6 @@ export default function Home() {
 
   if (phase === "checklist") {
     const left = items.length - checked.size;
-    const total = mode === "both" ? 2 : 1;
     return (
       <main className="alarm-glow animate-bg-alarm flex-1 grid place-items-center p-6">
         <Presence count={online} />
@@ -582,7 +612,7 @@ export default function Home() {
           <div className="flex items-center justify-between text-sm text-red-200/80">
             <span className="flex items-center gap-2">
               <Bell className="w-4 h-4 animate-bell text-red-400" />
-              {total === 2 ? "step 2 of 2 — before you leave" : "before you leave"}
+              "before you leave"
             </span>
             <span className="font-mono">{left} left</span>
           </div>
@@ -634,8 +664,7 @@ export default function Home() {
   }
 
   const pending = !quizDone && cards.length ? "quiz" : !checkDone && items.length ? "checklist" : null;
-  const pendingMode: Mode =
-    pending === "quiz" && !checkDone && items.length ? "both" : (pending ?? "both");
+  const pendingMode: Mode = pending ?? "quiz";
 
   return (
     <main className="calm-glow flex-1 p-6">
@@ -700,6 +729,22 @@ export default function Home() {
             >
               + add alarm
             </button>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-sm text-zinc-500">sound</span>
+            <div className="flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5 text-xs font-semibold">
+              {(["beep", "siren", "chime"] as const).map((s) => (
+                <button
+                  key={s}
+                  onClick={() => changeSound(s)}
+                  className={`rounded-md px-4 py-1.5 transition capitalize ${
+                    sound === s ? "bg-red-500 text-white" : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
           </div>
           {alarms.map((al) => {
             const disabled = al.type === "quiz" ? !cards.length : !items.length;
