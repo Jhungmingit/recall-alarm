@@ -5,12 +5,19 @@ import { supabase } from "@/lib/supabase";
 
 type Card = { id: string; question: string; answer: string; lapses: number };
 type CheckItem = { id: string; label: string };
+type AlarmType = "quiz" | "checklist";
+type Alarm = { id: string; type: AlarmType; time: string; armed: boolean };
 type Phase = "loading" | "ringing" | "snoozed" | "quiz" | "checklist" | "passed";
-type Mode = "quiz" | "checklist" | "both";
+type Mode = AlarmType | "both";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const SNOOZE_SECONDS = 20;
 const RING_LIMIT = 600;
+
+const DEFAULT_ALARMS: Alarm[] = [
+  { id: "a1", type: "quiz", time: "07:30", armed: false },
+  { id: "a2", type: "checklist", time: "08:45", armed: false },
+];
 
 function matches(input: string, answer: string) {
   const norm = (s: string) => s.trim().toLowerCase();
@@ -56,16 +63,13 @@ export default function Home() {
   const [mode, setMode] = useState<Mode>("both");
   const [cards, setCards] = useState<Card[]>([]);
   const [items, setItems] = useState<CheckItem[]>([]);
+  const [alarms, setAlarms] = useState<Alarm[]>(DEFAULT_ALARMS);
   const [quiz, setQuiz] = useState<Card[]>([]);
   const [qi, setQi] = useState(0);
   const [input, setInput] = useState("");
   const [wrong, setWrong] = useState(false);
   const [streak, setStreak] = useState(0);
   const [clock, setClock] = useState("");
-  const [quizTime, setQuizTime] = useState("07:30");
-  const [checkTime, setCheckTime] = useState("08:45");
-  const [quizArmed, setQuizArmed] = useState(false);
-  const [checkArmed, setCheckArmed] = useState(false);
   const [quizDone, setQuizDone] = useState(false);
   const [checkDone, setCheckDone] = useState(false);
   const [q, setQ] = useState("");
@@ -81,6 +85,7 @@ export default function Home() {
   const siren = useRef<{ ctx: AudioContext; t: ReturnType<typeof setInterval> } | null>(null);
   const snoozeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const ringStart = useRef<number | null>(null);
+  const lastFired = useRef<string | null>(null);
 
   const startSiren = () => {
     if (siren.current) return;
@@ -125,8 +130,24 @@ export default function Home() {
     setPhase("passed");
   };
 
-  const doneFor = (m: "quiz" | "checklist") =>
-    localStorage.getItem(m === "quiz" ? "ra_done_quiz" : "ra_done_checklist") === today();
+  const doneFor = (t: AlarmType) =>
+    localStorage.getItem(t === "quiz" ? "ra_done_quiz" : "ra_done_checklist") === today();
+
+  const saveAlarms = (next: Alarm[]) => {
+    setAlarms(next);
+    localStorage.setItem("ra_alarms", JSON.stringify(next));
+  };
+
+  const patchAlarm = (id: string, patch: Partial<Alarm>) =>
+    saveAlarms(alarms.map((al) => (al.id === id ? { ...al, ...patch } : al)));
+
+  const addAlarm = () =>
+    saveAlarms([
+      ...alarms,
+      { id: `a${Date.now()}`, type: "quiz", time: "12:00", armed: false },
+    ]);
+
+  const removeAlarm = (id: string) => saveAlarms(alarms.filter((al) => al.id !== id));
 
   useEffect(() => {
     const load = async () => {
@@ -139,8 +160,12 @@ export default function Home() {
       setCards(cardList);
       setItems(itemList);
       setStreak(Number(localStorage.getItem("ra_streak") ?? 0));
-      setQuizTime(localStorage.getItem("ra_time_quiz") ?? "07:30");
-      setCheckTime(localStorage.getItem("ra_time_checklist") ?? "08:45");
+      const saved = localStorage.getItem("ra_alarms");
+      if (saved) {
+        try {
+          setAlarms(JSON.parse(saved));
+        } catch {}
+      }
       const qd = doneFor("quiz") || !cardList.length;
       const cd = doneFor("checklist") || !itemList.length;
       setQuizDone(qd);
@@ -183,8 +208,17 @@ export default function Home() {
       setClock(now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
       const hm = now.toTimeString().slice(0, 5);
       if (phase === "passed") {
-        if (quizArmed && hm === quizTime && !quizDone && cards.length) ring("quiz");
-        else if (checkArmed && hm === checkTime && !checkDone && items.length) ring("checklist");
+        const due = alarms.find(
+          (al) =>
+            al.armed &&
+            al.time === hm &&
+            lastFired.current !== `${al.id}:${hm}` &&
+            (al.type === "quiz" ? cards.length : items.length)
+        );
+        if (due) {
+          lastFired.current = `${due.id}:${hm}`;
+          ring(due.type);
+        }
       }
       if (ringStart.current && phase !== "passed" && phase !== "snoozed") {
         const left = Math.max(0, RING_LIMIT - Math.floor((Date.now() - ringStart.current) / 1000));
@@ -193,7 +227,7 @@ export default function Home() {
       }
     }, 1000);
     return () => clearInterval(tick);
-  }, [quizTime, checkTime, quizArmed, checkArmed, quizDone, checkDone, phase, cards.length, items.length]);
+  }, [alarms, phase, cards.length, items.length]);
 
   useEffect(() => {
     if (phase === "ringing" || phase === "quiz" || phase === "checklist") startSiren();
@@ -230,7 +264,7 @@ export default function Home() {
     }, 1000);
   };
 
-  const markDone = (m: "quiz" | "checklist") => {
+  const markDone = (m: AlarmType) => {
     localStorage.setItem(m === "quiz" ? "ra_done_quiz" : "ra_done_checklist", today());
     if (m === "quiz") setQuizDone(true);
     else setCheckDone(true);
@@ -309,16 +343,6 @@ export default function Home() {
   const removeItem = async (id: string) => {
     setItems(items.filter((i) => i.id !== id));
     await supabase.from("checklist").delete().eq("id", id);
-  };
-
-  const saveTime = (which: "quiz" | "checklist", v: string) => {
-    if (which === "quiz") {
-      setQuizTime(v);
-      localStorage.setItem("ra_time_quiz", v);
-    } else {
-      setCheckTime(v);
-      localStorage.setItem("ra_time_checklist", v);
-    }
   };
 
   const ringLabel =
@@ -575,68 +599,81 @@ export default function Home() {
           </div>
         </section>
 
-        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-5 animate-fade-up">
-          <h2 className="font-bold text-lg">Alarms</h2>
-          {[
-            {
-              label: "words review",
-              desc: "rings until you pass the recall quiz",
-              time: quizTime,
-              armed: quizArmed,
-              setTime: (v: string) => saveTime("quiz", v),
-              toggle: () => setQuizArmed(!quizArmed),
-              test: () => ring("quiz"),
-              disabled: !cards.length,
-            },
-            {
-              label: "before you leave",
-              desc: "rings until every box is ticked",
-              time: checkTime,
-              armed: checkArmed,
-              setTime: (v: string) => saveTime("checklist", v),
-              toggle: () => setCheckArmed(!checkArmed),
-              test: () => ring("checklist"),
-              disabled: !items.length,
-            },
-          ].map((al) => (
-            <div key={al.label} className="rounded-xl bg-zinc-950/60 border border-zinc-800 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="font-semibold">{al.label}</p>
-                  <p className="text-xs text-zinc-500">{al.desc}</p>
+        <section className="rounded-2xl bg-zinc-900/70 border border-zinc-800 p-6 space-y-4 animate-fade-up">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-lg">Alarms</h2>
+            <button
+              onClick={addAlarm}
+              className="rounded-lg bg-zinc-800 px-4 py-1.5 text-sm font-semibold text-zinc-200 hover:bg-zinc-700 transition"
+            >
+              + add alarm
+            </button>
+          </div>
+          {alarms.map((al) => {
+            const disabled = al.type === "quiz" ? !cards.length : !items.length;
+            return (
+              <div
+                key={al.id}
+                className="rounded-xl bg-zinc-950/60 border border-zinc-800 p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex rounded-lg bg-zinc-900 border border-zinc-800 p-0.5 text-xs font-semibold">
+                    {(["quiz", "checklist"] as const).map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => patchAlarm(al.id, { type: t })}
+                        className={`rounded-md px-3 py-1.5 transition ${
+                          al.type === t
+                            ? "bg-red-500 text-white"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {t === "quiz" ? "words" : "leaving"}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => ring(al.type)}
+                      disabled={disabled}
+                      className="rounded-lg border border-red-900 px-3 py-1.5 text-xs text-red-400 hover:bg-red-950/60 transition disabled:opacity-40"
+                    >
+                      test
+                    </button>
+                    <button
+                      onClick={() => removeAlarm(al.id)}
+                      className="text-zinc-600 hover:text-red-400 transition px-1"
+                      aria-label="remove alarm"
+                    >
+                      ✕
+                    </button>
+                  </div>
                 </div>
-                <button
-                  onClick={al.test}
-                  disabled={al.disabled}
-                  className="rounded-lg border border-red-900 px-3 py-1.5 text-xs text-red-400 hover:bg-red-950/60 transition disabled:opacity-40"
-                >
-                  test
-                </button>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="time"
+                    value={al.time}
+                    onChange={(e) => patchAlarm(al.id, { time: e.target.value })}
+                    className="rounded-xl bg-zinc-900 border border-zinc-700 px-4 py-2 text-lg font-mono"
+                  />
+                  <button
+                    onClick={() => patchAlarm(al.id, { armed: !al.armed })}
+                    disabled={disabled}
+                    className={`rounded-xl px-5 py-2 font-semibold transition disabled:opacity-40 ${
+                      al.armed
+                        ? "bg-red-500 text-white"
+                        : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                    }`}
+                  >
+                    {al.armed ? "armed" : "arm"}
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-3">
-                <input
-                  type="time"
-                  value={al.time}
-                  onChange={(e) => al.setTime(e.target.value)}
-                  className="rounded-xl bg-zinc-900 border border-zinc-700 px-4 py-2 text-lg font-mono"
-                />
-                <button
-                  onClick={al.toggle}
-                  disabled={al.disabled}
-                  className={`rounded-xl px-5 py-2 font-semibold transition disabled:opacity-40 ${
-                    al.armed
-                      ? "bg-red-500 text-white"
-                      : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
-                  }`}
-                >
-                  {al.armed ? "armed" : "arm"}
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
           <p className="text-sm text-zinc-600">
             Keep the tab open — when a time hits, that alarm rings and locks until you
-            clear its challenge. Each alarm is independent.
+            clear its challenge.
           </p>
         </section>
 
