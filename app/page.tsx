@@ -170,20 +170,7 @@ export default function Home() {
       const cd = doneFor("checklist") || !itemList.length;
       setQuizDone(qd);
       setCheckDone(cd);
-      if (!qd && !cd) {
-        ringStart.current = Date.now();
-        setPhase("ringing");
-      } else if (!qd) {
-        ringStart.current = Date.now();
-        setMode("quiz");
-        setPhase("ringing");
-      } else if (!cd) {
-        ringStart.current = Date.now();
-        setMode("checklist");
-        setPhase("ringing");
-      } else {
-        setPhase("passed");
-      }
+      setPhase("passed");
     };
     load();
   }, []);
@@ -546,6 +533,8 @@ export default function Home() {
   }
 
   const pending = !quizDone && cards.length ? "quiz" : !checkDone && items.length ? "checklist" : null;
+  const pendingMode: Mode =
+    pending === "quiz" && !checkDone && items.length ? "both" : (pending ?? "both");
 
   return (
     <main className="calm-glow flex-1 p-6">
@@ -562,20 +551,22 @@ export default function Home() {
             <p className="text-amber-400/90">
               fine, it gave up after 10 minutes — no streak today
             </p>
-          ) : pending ? (
+          ) : (
             <div className="space-y-2">
-              <p className="text-amber-400/90">
-                still due: {pending === "quiz" ? "words review" : "leaving checklist"}
-              </p>
+              {pending ? (
+                <p className="text-amber-400/90">
+                  still due: {pending === "quiz" ? "words review" : "leaving checklist"}
+                </p>
+              ) : (
+                <p className="text-zinc-400">all clear. see you tomorrow.</p>
+              )}
               <button
-                onClick={() => ring(pending)}
+                onClick={() => ring(pendingMode)}
                 className="rounded-full bg-red-500 px-6 py-2 text-sm font-bold text-white hover:bg-red-400 transition"
               >
-                do it now
+                {pending ? "do it now" : "🔔 demo the alarm"}
               </button>
             </div>
-          ) : (
-            <p className="text-zinc-400">all clear. see you tomorrow.</p>
           )}
           <p className="font-mono text-xl text-zinc-600 tabular-nums">{clock}</p>
         </header>
